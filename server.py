@@ -112,7 +112,7 @@ async def session_listing():
         item = items.setdefault(sid, {})
         item.update({
             "id": sid, "backend": session.backend, "created_at": session.created_at,
-            "clients": len(session.clients),
+            "clients": len(session.clients), "owner": session.owner or item.get("owner", ""),
         })
         if session.backend == "pty":
             item["name"] = session.name
@@ -166,16 +166,32 @@ async def rename_session(session_id, backend, name):
         return item
 
 
-async def acquire_session(session_id, backend, term, colorterm, rows, cols):
+async def remember_tmux_owner(backend, session_id, target, owner):
+    try:
+        await asyncio.to_thread(backend.set_owner, session_id, target, owner)
+    except (TmuxError, ValueError):
+        logging.warning("[%s] tmux owner metadata unavailable", session_id)
+
+
+async def acquire_session(session_id, backend, term, colorterm, rows, cols, device_owner=""):
     async with _session_lock:
         if session_id in sessions:
             session = sessions[session_id]
             if session.backend != backend:
                 raise TmuxError("session belongs to a different backend")
+            item = None
             if backend == "tmux":
                 item = next((item for item in await tmux_listing() if item["id"] == session_id), None)
                 if item:
                     session.name = item["name"]
+                    if not session.owner and item.get("owner"):
+                        session.owner = item["owner"]
+            if device_owner and not session.owner:
+                session.owner = device_owner
+                if backend == "tmux" and session.tmux_backend and session.tmux_target:
+                    await remember_tmux_owner(
+                        session.tmux_backend, session_id, session.tmux_target, device_owner,
+                    )
             return session
         known = await session_listing()
         existing = next((item for item in known if item["id"] == session_id), None)
@@ -184,7 +200,7 @@ async def acquire_session(session_id, backend, term, colorterm, rows, cols):
         if MAX_SESSIONS and not existing and len(known) >= MAX_SESSIONS:
             raise TmuxError("max sessions reached")
         command = None
-        owner = None
+        backend_owner = None
         if backend == "tmux":
             if not existing:
                 if session_id.startswith("tmux_external_"):
@@ -197,18 +213,22 @@ async def acquire_session(session_id, backend, term, colorterm, rows, cols):
                 existing = next(
                     item for item in await tmux_listing() if item["id"] == session_id
                 )
-            owner = tmux_backend if existing["source"] == "web" else native_tmux_backend
-            command = owner.attach_command(session_id, existing["tmux_id"])
+            backend_owner = tmux_backend if existing["source"] == "web" else native_tmux_backend
+            if device_owner and not existing.get("owner"):
+                await remember_tmux_owner(backend_owner, session_id, existing["tmux_id"], device_owner)
+                existing["owner"] = device_owner
+            command = backend_owner.attach_command(session_id, existing["tmux_id"])
         session = Session(
             session_id, IOLoop.current(), shell=SHELL, cwd=CWD, term=term,
             colorterm=colorterm, rows=rows, cols=cols, backend=backend, command=command,
         )
         if existing:
             session.created_at = existing["created_at"]
-        session.tmux_backend = owner
+        session.tmux_backend = backend_owner
         session.tmux_target = existing["tmux_id"] if existing else None
         session.name = existing.get("name", "") if existing else ""
         session.managed = existing.get("managed", True) if existing else True
+        session.owner = (existing.get("owner", "") if existing else "") or device_owner or ""
         sessions[session_id] = session
         return session
 
@@ -332,6 +352,7 @@ class Session:
         self.backend = backend
         self.io_loop = io_loop
         self.clients = set()
+        self.owner = ""
         self.buffer = deque()       # recent raw output bytes
         self.buffer_bytes = 0
         self.closed = False
@@ -485,6 +506,7 @@ class Session:
 
     def add_client(self, client):
         self.clients.add(client)
+        self.apply_client_sizes()
         # The buffer is only mutated on the IOLoop thread, so joining it here
         # is safe; output produced later is broadcast in queue order and can
         # never overtake this replay.
@@ -496,6 +518,7 @@ class Session:
 
     def remove_client(self, client):
         self.clients.discard(client)
+        self.apply_client_sizes()
 
     def write(self, data):
         if not isinstance(data, str):
@@ -518,6 +541,20 @@ class Session:
                 return False
             self._input_pending_bytes += len(data)
         return True
+
+    def client_size(self):
+        sizes = [
+            (client.rows, client.cols) for client in self.clients
+            if type(getattr(client, "rows", None)) is int and type(getattr(client, "cols", None)) is int
+        ]
+        if not sizes:
+            return None
+        return min(rows for rows, _ in sizes), min(cols for _, cols in sizes)
+
+    def apply_client_sizes(self, redraw=False):
+        size = self.client_size()
+        if size:
+            self.resize(size[0], size[1], redraw=redraw)
 
     def resize(self, rows, cols, redraw=False):
         if self.closed or not self.process:
@@ -585,6 +622,8 @@ class TerminalWSHandler(tornado.websocket.WebSocketHandler):
         super().__init__(*args, **kwargs)
         self._pending_bytes = 0
         self._dropped = False
+        self.rows = None
+        self.cols = None
 
     async def open(self):
         if not _check_token(self):
@@ -630,12 +669,22 @@ class TerminalWSHandler(tornado.websocket.WebSocketHandler):
             rows = TERMINAL_ROWS
         if not 1 <= cols <= 1000:
             cols = TERMINAL_COLS
+        device_owner = self.get_argument("owner", default="")
+        if not SESSION_ID_RE.fullmatch(device_owner):
+            device_owner = ""
+        explicit_share = self.get_argument("share", default="") == "1"
         try:
-            session = await acquire_session(sid, backend, term, colorterm, rows, cols)
+            session = await acquire_session(sid, backend, term, colorterm, rows, cols, device_owner)
         except Exception as exc:
             logging.exception("[%s] Failed to spawn session", sid)
             message = str(exc) if isinstance(exc, TmuxError) else "failed to spawn session"
             await self.write_message(json.dumps({"type": "error", "message": message}))
+            self.close()
+            return
+        if session.owner and device_owner and session.owner != device_owner and not explicit_share:
+            await self.write_message(json.dumps({
+                "type": "error", "message": "session belongs to another device",
+            }))
             self.close()
             return
 
@@ -645,7 +694,7 @@ class TerminalWSHandler(tornado.websocket.WebSocketHandler):
         self._send(json.dumps({"type": "session_ready"}), binary=False)
         self._send(json.dumps({
             "type": "session_info", "id": sid, "name": self.session.name,
-            "managed": self.session.managed,
+            "managed": self.session.managed, "owner": self.session.owner,
         }), binary=False)
         logging.info("[%s] Client connected (total %d)", sid, len(self.session.clients))
 
@@ -680,7 +729,9 @@ class TerminalWSHandler(tornado.websocket.WebSocketHandler):
                     "type": "request_error", "message": "resize requires integer rows 1-500 and cols 1-1000",
                 }), binary=False)
                 return
-            self.session.resize(rows, cols, redraw=msg.get("redraw") is True)
+            self.rows = rows
+            self.cols = cols
+            self.session.apply_client_sizes(redraw=msg.get("redraw") is True)
             if self.session.backend == "tmux" and msg.get("redraw") is True:
                 try:
                     await asyncio.to_thread(

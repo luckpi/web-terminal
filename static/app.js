@@ -279,6 +279,7 @@ function updateTabTitle(tab) {
 function applySessionMetadata(tab, metadata) {
   if (typeof metadata.name === 'string') tab.name = metadata.name;
   if (typeof metadata.managed === 'boolean') tab.managed = metadata.managed;
+  if (typeof metadata.owner === 'string') tab.owner = metadata.owner;
   updateTabTitle(tab);
 }
 
@@ -336,13 +337,43 @@ function applyTerminalSettings() {
 
 function applyTabSize(tab) {
   if (!tab || !tab.term) return;
+  const term = tab.term;
+  const buffer = term.buffer && term.buffer.active;
+  const distanceFromBottom = buffer ? Math.max(0, buffer.baseY - buffer.viewportY) : 0;
+  const followOutput = distanceFromBottom <= term.rows;
+  const previousCols = term.cols;
+  const previousRows = term.rows;
   if (currentSettings.autoFit) {
     try { tab.fitAddon.fit(); } catch (e) {}
   } else {
     const cols = parseInt(currentSettings.termCols, 10) || 80;
     const rows = parseInt(currentSettings.termRows, 10) || 24;
-    if (tab.term.cols === cols && tab.term.rows === rows) return;
-    try { tab.term.resize(cols, rows); } catch (e) {}
+    if (term.cols === cols && term.rows === rows) return;
+    try { term.resize(cols, rows); } catch (e) {}
+  }
+  // Reflow keeps an absolute viewport line when the user is even one row
+  // above the bottom. Narrowing can then turn that tiny offset into hundreds
+  // of wrapped lines to scroll through. Treat positions within one screen of
+  // the bottom as still following output and pin them back to the newest row.
+  if (followOutput && (term.cols !== previousCols || term.rows !== previousRows)) {
+    // xterm updates buffer dimensions before its scrollable DOM area catches
+    // up. During that interval scrollToBottom() is clamped to the old maximum,
+    // so retry briefly until the viewport can actually reach the newest row.
+    const pinToBottom = (attempts = 12) => {
+      try { term.scrollToBottom(); } catch (e) {}
+      const activeBuffer = term.buffer && term.buffer.active;
+      if (!activeBuffer || activeBuffer.viewportY === activeBuffer.baseY || attempts <= 0) return;
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => pinToBottom(attempts - 1));
+      } else {
+        setTimeout(() => pinToBottom(attempts - 1), 16);
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => pinToBottom());
+    } else {
+      setTimeout(() => pinToBottom(), 0);
+    }
   }
 }
 
@@ -382,12 +413,17 @@ function scheduleTerminalRefresh(tab) {
   }, 100);
 }
 
-function sendTabSize(tab, redraw = false) {
+function sendTabSize(tab, redraw = false, force = false) {
   if (!tab || !tab.term || !tab.ws || tab.ws.readyState !== WebSocket.OPEN) return;
   if (tab.resizeTimer) clearTimeout(tab.resizeTimer);
   tab.resizeTimer = null;
+  const cols = tab.term.cols;
+  const rows = tab.term.rows;
+  if (!force && !redraw && tab.lastSentCols === cols && tab.lastSentRows === rows) return;
+  tab.lastSentCols = cols;
+  tab.lastSentRows = rows;
   tab.ws.send(JSON.stringify({
-    type: 'resize', cols: tab.term.cols, rows: tab.term.rows, redraw
+    type: 'resize', cols, rows, redraw
   }));
 }
 
@@ -530,6 +566,17 @@ function genSessionId() {
   return Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
 }
 
+function getDeviceId() {
+  let id = localStorage.getItem('webterm-device-id') || '';
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+    id = genSessionId();
+    localStorage.setItem('webterm-device-id', id);
+  }
+  return id;
+}
+
+const deviceId = getDeviceId();
+
 function getQuerySession() {
   const m = /[?&]session=([^&]+)/.exec(location.search);
   return m ? decodeURIComponent(m[1]) : null;
@@ -555,13 +602,14 @@ function debounce(fn, wait) {
   };
 }
 
-function getWsUrl(sessionId, backend = 'pty') {
+function getWsUrl(sessionId, backend = 'pty', shared = false) {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const term = encodeURIComponent(currentSettings.term || 'xterm-256color');
   const colorterm = currentSettings.colorterm ? encodeURIComponent(currentSettings.colorterm) : '';
   const rows = parseInt(currentSettings.termRows, 10) || 24;
   const cols = parseInt(currentSettings.termCols, 10) || 80;
-  const url = `${proto}//${location.host}/ws?session=${encodeURIComponent(sessionId)}&backend=${backend}&term=${term}&colorterm=${colorterm}&rows=${rows}&cols=${cols}`;
+  let url = `${proto}//${location.host}/ws?session=${encodeURIComponent(sessionId)}&backend=${backend}&term=${term}&colorterm=${colorterm}&rows=${rows}&cols=${cols}&owner=${encodeURIComponent(deviceId)}`;
+  if (shared) url += '&share=1';
   return appendToken(url);
 }
 
@@ -641,7 +689,7 @@ function retryActiveConnection() {
 }
 
 function syncTerminalSize(tab) {
-  sendTabSize(tab, true);
+  sendTabSize(tab, true, true);
   renderStatus();
 }
 
@@ -670,9 +718,11 @@ function reconnectTab(tab) {
     try { tab.ws.onmessage = null; } catch (e) {}
     try { tab.ws.close(); } catch (e) {}
   }
-  const ws = new WebSocket(getWsUrl(tab.id, tab.backend));
+  const ws = new WebSocket(getWsUrl(tab.id, tab.backend, tab.shared));
   ws.binaryType = 'arraybuffer';
   tab.ws = ws;
+  tab.lastSentCols = null;
+  tab.lastSentRows = null;
   tab.initialSync = true;
   tab.receivingReplay = false;
   tab.intentionalClose = false;
@@ -1044,6 +1094,7 @@ function createTab(sessionId, active = false, backend = 'pty', metadata = {}) {
   const existing = tabs.find(t => t.id === sessionId);
   if (existing) {
     applySessionMetadata(existing, metadata);
+    existing.shared = existing.shared || (getQuerySession() === sessionId && !!existing.owner && existing.owner !== deviceId);
     if (active) switchTab(sessionId);
     return existing;
   }
@@ -1087,9 +1138,10 @@ function createTab(sessionId, active = false, backend = 'pty', metadata = {}) {
   container.className = 'term-container' + (active ? ' active' : '');
   terminalArea.appendChild(container);
 
-  const tab = { state: 'disconnected', reconnectAttempts: 0, id: sessionId, sessionId, backend, tabEl, titleEl, container, term: null, fitAddon: null, searchAddon: null, searchTerm: '', ws: null, initialSync: true, intentionalClose: false, parked: false, awaitingPong: false, probeTimer: null, resizeTimer: null, copyTimer: null, title: getTabTitle(sessionId), cancelInertia: null, name: '', terminalTitle: '', managed: true };
+  const tab = { state: 'disconnected', reconnectAttempts: 0, id: sessionId, sessionId, backend, tabEl, titleEl, container, term: null, fitAddon: null, searchAddon: null, searchTerm: '', ws: null, initialSync: true, intentionalClose: false, parked: false, awaitingPong: false, probeTimer: null, resizeTimer: null, copyTimer: null, lastSentCols: null, lastSentRows: null, title: getTabTitle(sessionId), cancelInertia: null, name: '', terminalTitle: '', managed: true, owner: '', shared: false };
   tabs.push(tab);
   applySessionMetadata(tab, metadata);
+  tab.shared = getQuerySession() === sessionId && !!tab.owner && tab.owner !== deviceId;
 
   titleEl.addEventListener('dblclick', (e) => {
     e.stopPropagation();
@@ -1279,11 +1331,18 @@ async function closeAllTabs() {
   }
 }
 
-function updateLayout() {
-  // Use visualViewport height when available so the terminal stays within
-  // the visible area when the mobile virtual keyboard appears.
-  const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+function syncViewportHeight() {
+  // iOS keeps the layout viewport at its original height and scrolls the
+  // visual viewport down when the keyboard opens. The distance from the
+  // layout top to the keyboard is therefore offsetTop + height, not just
+  // height; using only height leaves a gap below the shortcut bar.
+  const viewport = window.visualViewport;
+  const h = viewport ? (viewport.offsetTop || 0) + viewport.height : window.innerHeight;
   document.body.style.height = h + 'px';
+}
+
+function updateLayout() {
+  syncViewportHeight();
   const tab = tabs.find(t => t.id === activeTabId);
   if (currentSettings.autoFit) applyTabSize(tab);
   scheduleTerminalRefresh(tab);
@@ -1299,12 +1358,15 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) restoreTerminal();
 });
 if (window.visualViewport) {
-  window.visualViewport.addEventListener('resize', debounce(updateLayout, 100));
+  const scheduleViewportLayout = debounce(updateLayout, 100);
   window.visualViewport.addEventListener('resize', () => {
+    syncViewportHeight();
+    scheduleViewportLayout();
     // Keyboard or address-bar changes can shift touch coordinates and
     // cause in-flight fling scrolls to feel jumpy; stop them.
     tabs.forEach(t => t.cancelInertia && t.cancelInertia());
   });
+  window.visualViewport.addEventListener('scroll', syncViewportHeight);
 }
 
 function sendTerminalInput(tab, data, literal = false, preserveModifiers = false) {
@@ -1642,7 +1704,9 @@ async function refreshSessions() {
     if (querySid && !sessList.some(session => session.id === querySid)) {
       sessList.push({ id: querySid, backend: queryBackend });
     }
-    sessList.forEach(session => createTab(session.id, false, session.backend || 'pty', session));
+    sessList
+      .filter(session => !session.owner || session.owner === deviceId || session.id === querySid)
+      .forEach(session => createTab(session.id, false, session.backend || 'pty', session));
     const initial = tabs.find(tab => tab.id === querySid)
       || visibleTabs().find(tab => tab.id === activeTabId) || visibleTabs()[0];
     if (initial) switchTab(initial.id);

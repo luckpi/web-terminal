@@ -85,10 +85,14 @@ class TmuxTests(AsyncHTTPTestCase):
         result = self.native_backend.run("new-session", "-d", "-s", "server_box", "-c", "/tmp", "/bin/bash")
         self.assertEqual(result.returncode, 0)
 
-    async def connect(self, sid, backend="tmux"):
-        return await websocket_connect(self.get_url(
-            f"/ws?session={sid}&backend={backend}&cols=80&rows=24"
+    async def connect(self, sid, backend="tmux", owner=""):
+        owner_query = f"&owner={owner}" if owner else ""
+        ws = await websocket_connect(self.get_url(
+            f"/ws?session={sid}&backend={backend}&cols=80&rows=24{owner_query}"
         ).replace("http:", "ws:", 1))
+        # tmux attach can discard keyboard input while it is initializing.
+        await asyncio.sleep(0.2)
+        return ws
 
     async def output_until(self, ws, marker):
         output = b""
@@ -125,6 +129,27 @@ class TmuxTests(AsyncHTTPTestCase):
         )
         self.assertEqual(response.code, 204)
         self.assertEqual(self.backend.list_sessions(), [])
+        ws.close()
+
+    @gen_test
+    async def test_tmux_owner_survives_wrapper_shutdown(self):
+        ws = await self.connect("owned", owner="device-a")
+        await asyncio.sleep(0.2)
+        self.assertEqual(server.sessions["owned"].owner, "device-a")
+        server.sessions["owned"].close()
+        ws.close()
+
+        listing = await server.session_listing()
+        item = next(item for item in listing if item["id"] == "owned")
+        self.assertEqual(item["owner"], "device-a")
+
+        ws = await self.connect("owned")
+        await asyncio.sleep(0.2)
+        self.assertEqual(server.sessions["owned"].owner, "device-a")
+        response = await self.http_client.fetch(
+            self.get_url("/api/sessions/owned?backend=tmux"), method="DELETE",
+        )
+        self.assertEqual(response.code, 204)
         ws.close()
 
     @gen_test

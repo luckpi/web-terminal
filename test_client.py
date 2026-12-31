@@ -155,6 +155,71 @@ async def test_resize():
     print("OK\n")
 
 
+async def test_shared_resize():
+    print("--- test_shared_resize ---")
+    session = "test_shared_resize"
+    ws1 = await websocket_connect(ws_url(f"/ws?session={session}&owner=device-a"))
+    ws2 = await websocket_connect(ws_url(f"/ws?session={session}&owner=device-b&share=1"))
+    try:
+        await asyncio.sleep(0.3)
+        await collect_output(ws1, idle_timeout=0.3)
+        await collect_output(ws2, idle_timeout=0.3)
+
+        await ws1.write_message(json.dumps({"type": "resize", "rows": 40, "cols": 120}))
+        await ws2.write_message(json.dumps({"type": "resize", "rows": 30, "cols": 100}))
+        await asyncio.sleep(0.3)
+        await ws1.write_message(json.dumps({"type": "input", "data": "stty size\n"}))
+        out = await collect_output(ws1, idle_timeout=0.8)
+        assert b"30 100" in out, out
+
+        ws2.close()
+        await asyncio.sleep(0.5)
+        await ws1.write_message(json.dumps({"type": "input", "data": "stty size\n"}))
+        out = await collect_output(ws1, idle_timeout=0.8)
+        assert b"40 120" in out, out
+    finally:
+        await ws1.write_message(json.dumps({"type": "close"}))
+        await asyncio.sleep(0.3)
+        ws1.close()
+        ws2.close()
+    print("OK\n")
+
+
+async def test_owner_claim_and_api():
+    print("--- test_owner_claim_and_api ---")
+    client = AsyncHTTPClient()
+    headers = {"X-Token": TOKEN} if TOKEN else {}
+    session = "test_owner_claim"
+
+    ws = await websocket_connect(ws_url(f"/ws?session={session}"))
+    await collect_output(ws, idle_timeout=0.4)
+    ws.close()
+    await asyncio.sleep(0.2)
+    resp = await client.fetch("http://127.0.0.1:8765/api/sessions", headers=headers)
+    item = next(item for item in json.loads(resp.body.decode()) if item["id"] == session)
+    assert item.get("owner", "") == ""
+
+    ws = await websocket_connect(ws_url(f"/ws?session={session}&owner=device-b"))
+    await collect_output(ws, idle_timeout=0.4)
+    resp = await client.fetch("http://127.0.0.1:8765/api/sessions", headers=headers)
+    item = next(item for item in json.loads(resp.body.decode()) if item["id"] == session)
+    assert item["owner"] == "device-b"
+
+    rejected = await websocket_connect(ws_url(f"/ws?session={session}&owner=device-c"))
+    message = json.loads(await rejected.read_message())
+    assert message["type"] == "error" and "another device" in message["message"]
+    rejected.close()
+
+    shared = await websocket_connect(ws_url(f"/ws?session={session}&owner=device-c&share=1"))
+    await collect_output(shared, idle_timeout=0.3)
+    shared.close()
+
+    await ws.write_message(json.dumps({"type": "close"}))
+    await asyncio.sleep(0.3)
+    ws.close()
+    print("OK\n")
+
+
 async def test_http_api():
     print("--- test_http_api ---")
     client = AsyncHTTPClient()
@@ -248,7 +313,9 @@ async def main():
     await test_persistence()
     await test_close()
     await test_resize()
+    await test_shared_resize()
     await test_redraw()
+    await test_owner_claim_and_api()
     await test_http_api()
     await test_auth_rejection()
     print("All tests passed.")

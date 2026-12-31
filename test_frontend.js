@@ -208,6 +208,20 @@ test('fixed-size layout updates redraw without resizing the terminal', () => {
   assert.deepEqual(app.tab.term.refreshes, [[0, 23]]);
 });
 
+test('mobile layout reaches the keyboard across a scrolled visual viewport', () => {
+  const app = setup();
+  app.run('syncViewportHeight()');
+  assert.equal(app.context.document.body.style.height, '800px');
+  app.context.window.visualViewport = { height: 430, offsetTop: 120 };
+  app.run('syncViewportHeight()');
+  assert.equal(app.context.document.body.style.height, '550px');
+});
+
+test('mobile browsers are asked to resize content around the keyboard', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  assert.match(html, /interactive-widget=resizes-content/);
+});
+
 test('closing a tab cancels its pending refresh', async () => {
   const app = setup();
   app.tab.term.parsed();
@@ -301,6 +315,55 @@ test('tmux websocket URLs preserve the selected backend', () => {
   const app = setup();
   app.run("createTab('persistent', false, 'tmux'); switchTab('persistent')");
   assert.equal(new URL(app.run('tabs[1].ws.url')).searchParams.get('backend'), 'tmux');
+});
+
+test('websocket URLs carry a stable device owner', () => {
+  const app = setup();
+  app.run("reconnectTab(tabs[0])");
+  const owner = new URL(app.tab.ws.url).searchParams.get('owner');
+  assert.equal(owner, app.storage.get('webterm-device-id'));
+  app.run("createTab('second', true)");
+  assert.equal(new URL(app.run('tabs[1].ws.url')).searchParams.get('owner'), owner);
+});
+
+test('ordinary resize reports are deduplicated but reconnect sync is forced', () => {
+  const app = setup();
+  app.run('currentSettings.keepaliveInterval = 0; reconnectTab(tabs[0]); tabs[0].ws.readyState = 1');
+  app.run('sendTabSize(tabs[0]); sendTabSize(tabs[0])');
+  assert.equal(app.tab.ws.messages.length, 1);
+  app.tab.term.cols = 100;
+  app.run('sendTabSize(tabs[0])');
+  assert.equal(app.tab.ws.messages.length, 2);
+  app.run('reconnectTab(tabs[0]); tabs[0].ws.readyState = 1');
+  app.run('sendTabSize(tabs[0]); sendTabSize(tabs[0], true, true)');
+  assert.equal(app.tab.ws.messages.length, 2);
+});
+
+test('session restore hides other devices but keeps unowned and explicitly linked sessions', async () => {
+  const app = setup();
+  const owner = app.run('deviceId');
+  app.context.fetch = async url => ({
+    ok: true, status: 200,
+    json: async () => url.includes('backends') ? { pty: true, tmux: false }
+      : [
+        { id: 'mine', backend: 'pty', owner },
+        { id: 'other-device', backend: 'pty', owner: 'another-device' },
+        { id: 'legacy', backend: 'pty' },
+      ]
+  });
+  await app.run('refreshSessions()');
+  const ids = app.run("tabs.map(tab => tab.id)");
+  assert.ok(ids.includes('mine'));
+  assert.ok(ids.includes('legacy'));
+  assert.equal(ids.includes('other-device'), false);
+
+  app.context.location.search = '?session=other-device&backend=pty';
+  await app.run('refreshSessions()');
+  assert.equal(app.run("tabs.some(tab => tab.id === 'other-device')"), true);
+  assert.equal(app.run("tabs.find(tab => tab.id === 'other-device').shared"), true);
+  const sharedUrl = new URL(app.run("tabs.find(tab => tab.id === 'other-device').ws.url"));
+  assert.equal(sharedUrl.searchParams.get('share'), '1');
+  assert.equal(new URL(app.tab.ws.url).searchParams.get('share'), null);
 });
 
 test('new sessions respect group and backend availability', () => {

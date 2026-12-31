@@ -44,7 +44,7 @@ class TmuxBackend:
             return []
         result = self.run(
             "list-sessions", "-F",
-            "#{session_id}\t#{session_created}\t#{pid}\t#{@web_terminal_id}\t#{session_name}",
+            "#{session_id}\t#{session_created}\t#{pid}\t#{@web_terminal_id}\t#{@web_terminal_owner}\t#{session_name}",
         )
         if result.returncode:
             if any(message in result.stderr for message in ("no sessions", "no server running", "error connecting")):
@@ -52,19 +52,21 @@ class TmuxBackend:
             raise TmuxError("cannot list tmux sessions; check web-terminal-tmux.service")
         items = []
         for line in result.stdout.splitlines():
-            fields = line.split("\t", 4)
-            if len(fields) != 5:
+            fields = line.split("\t", 5)
+            if len(fields) != 6:
                 continue
-            target, created, pid, tagged_id, name = fields
+            target, created, pid, tagged_id, owner, name = fields
             if not re.fullmatch(r"\$\d+", target) or not pid.isdecimal() or not created.isdecimal():
                 continue
             owned_id = tagged_id or (name[3:] if name.startswith("wt_") else "")
             owned = self.managed and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", owned_id))
             session_id = owned_id if owned else f"tmux_external_{self.source}_{pid}_{target[1:]}"
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", owner):
+                owner = ""
             items.append({
                 "id": session_id, "backend": "tmux", "name": name,
                 "source": self.source, "managed": owned, "tmux_id": target, "server_pid": pid,
-                "created_at": float(created), "clients": 0,
+                "created_at": float(created), "clients": 0, "owner": owner,
             })
         return items
 
@@ -90,6 +92,13 @@ class TmuxBackend:
             raise TmuxError("cannot create tmux session")
         target = result.stdout.strip()
         self.run("set-option", "-t", self.target(session_id, target), "@web_terminal_id", session_id)
+
+    def set_owner(self, session_id, target, owner):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", owner):
+            raise ValueError("invalid device owner")
+        result = self.run("set-option", "-t", self.target(session_id, target), "@web_terminal_owner", owner)
+        if result.returncode:
+            raise TmuxError("cannot preserve tmux session owner")
 
     def target(self, session_id, target=None):
         self.name(session_id)

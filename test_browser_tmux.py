@@ -296,6 +296,7 @@ class BrowserTests(AsyncTestCase):
         self.assertEqual(await self.evaluate("tabs[0].managed"), False)
         self.assertEqual(await self.evaluate("tabs[0].titleEl.textContent"), "native-work")
         self.assertEqual(await self.evaluate("document.getElementById('terminal-title').textContent"), "native-work")
+        shared_sid = await self.evaluate("tabs[0].id")
         self.spawn([
             BROWSER, "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run",
             "--no-default-browser-check", "--no-proxy-server",
@@ -318,7 +319,7 @@ class BrowserTests(AsyncTestCase):
             await self.call("Emulation.setDeviceMetricsOverride", {
                 "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True,
             })
-            await self.call("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/"})
+            await self.call("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/?session={shared_sid}&backend=tmux"})
             await self.wait_for("typeof tabs !== 'undefined' && tabs.length === 1 && tabs[0].ws?.readyState === 1")
             self.assertEqual(await self.evaluate("localStorage.getItem('webterm-titles')"), None)
             self.debug = desktop_debug

@@ -18,6 +18,8 @@ class ResizeTests(unittest.TestCase):
         self.session.id = "test_redraw"
         self.session.closed = False
         self.session.process = Mock()
+        self.session.buffer = []
+        self.session.buffer_bytes = 0
         self.session.process.fd = 42
         self.session.process.getwinsize.return_value = (24, 80)
 
@@ -54,6 +56,27 @@ class ResizeTests(unittest.TestCase):
         self.session.resize(24, 80, redraw=True)
         self.session.process.setwinsize.assert_not_called()
         killpg.assert_not_called()
+
+    def test_shared_session_uses_per_axis_smallest_client(self):
+        self.session.clients = set()
+        first = Mock(rows=40, cols=120)
+        second = Mock(rows=30, cols=100)
+        self.session.add_client(first)
+        self.session.process.setwinsize.assert_called_with(40, 120)
+        self.session.add_client(second)
+        self.session.process.setwinsize.assert_called_with(30, 100)
+
+        first.rows, first.cols = 35, 90
+        self.session.apply_client_sizes()
+        self.session.process.setwinsize.assert_called_with(30, 90)
+
+        self.session.remove_client(second)
+        self.session.process.setwinsize.assert_called_with(35, 90)
+
+    def test_clients_without_reported_sizes_do_not_resize_shared_session(self):
+        self.session.clients = set()
+        self.session.add_client(Mock())
+        self.session.process.setwinsize.assert_not_called()
 
 
 class QueueTests(unittest.TestCase):

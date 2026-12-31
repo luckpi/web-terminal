@@ -121,6 +121,72 @@ class TerminalBrowserTests(unittest.TestCase):
         expected = f"{dimensions['rows']} {dimensions['cols']}"
         self.page.wait_for_function(f'({last_size})() === {json.dumps(expected)}')
 
+    def test_resize_near_bottom_stays_on_latest_line(self):
+        self.create_terminal()
+        self.page.set_viewport_size({'width': 1000, 'height': 700})
+        self.page.evaluate('updateLayout()')
+        self.page.wait_for_function("tabs[0].term.cols > 80")
+        self.page.evaluate('''async () => {
+          const term=tabs[0].term;
+          const line='x'.repeat(150)+'\\n';
+          await new Promise(resolve=>term.write(line.repeat(1000),resolve));
+          term.scrollToBottom();
+        }''')
+        self.page.wait_for_function("tabs[0].term.buffer.active.baseY === tabs[0].term.buffer.active.viewportY")
+        self.page.evaluate('tabs[0].term.scrollLines(-1)')
+        self.page.wait_for_function("tabs[0].term.buffer.active.baseY - tabs[0].term.buffer.active.viewportY === 1")
+        self.page.set_viewport_size({'width': 300, 'height': 700})
+        self.page.evaluate('updateLayout()')
+        self.page.wait_for_function("tabs[0].term.cols < 60")
+        self.page.wait_for_timeout(250)
+        position = self.page.evaluate('''() => {
+          const buffer=tabs[0].term.buffer.active;
+          return {baseY:buffer.baseY, viewportY:buffer.viewportY};
+        }''')
+        self.assertEqual(position['viewportY'], position['baseY'])
+
+    def test_mobile_height_resize_stays_on_latest_line(self):
+        self.create_terminal()
+        self.page.evaluate('''async () => {
+          const term=tabs[0].term;
+          await new Promise(resolve=>term.write(('x\\n').repeat(1000),resolve));
+          term.scrollToBottom();
+        }''')
+        self.page.wait_for_function("tabs[0].term.buffer.active.baseY === tabs[0].term.buffer.active.viewportY")
+
+        for height in (420, 844):
+            self.page.evaluate('tabs[0].term.scrollLines(-1)')
+            self.page.wait_for_function("tabs[0].term.buffer.active.baseY - tabs[0].term.buffer.active.viewportY === 1")
+            rows = self.page.evaluate('tabs[0].term.rows')
+            self.page.set_viewport_size({'width': 390, 'height': height})
+            self.page.evaluate('updateLayout()')
+            self.page.wait_for_function(f"tabs[0].term.rows !== {rows}")
+            self.page.wait_for_timeout(250)
+            position = self.page.evaluate('''() => {
+              const buffer=tabs[0].term.buffer.active;
+              return {baseY:buffer.baseY, viewportY:buffer.viewportY};
+            }''')
+            self.assertEqual(position['viewportY'], position['baseY'])
+
+    def test_device_owner_filters_restore_and_explicit_share(self):
+        self.create_terminal()
+        session_id = self.page.evaluate('tabs[0].id')
+        owner = self.page.evaluate("localStorage.getItem('webterm-device-id')")
+        self.assertTrue(owner)
+        self.assertIn(f'owner={owner}', self.page.evaluate('tabs[0].ws.url'))
+        sessions = self.context.request.get(self.url + '/api/sessions').json()
+        self.assertEqual(next(item for item in sessions if item['id'] == session_id)['owner'], owner)
+
+        self.page.evaluate("localStorage.setItem('webterm-device-id', 'another-device')")
+        self.page.goto(self.url + '/')
+        self.page.locator('#empty-state.visible').wait_for()
+        self.assertFalse(self.page.evaluate(f"tabs.some(tab => tab.id === {json.dumps(session_id)})"))
+
+        self.page.goto(self.url + '/?session=' + session_id + '&backend=pty')
+        self.page.wait_for_function(
+            f"tabs.some(tab => tab.id === {json.dumps(session_id)} && tab.state === 'connected')"
+        )
+
     def test_manual_and_automatic_reconnection(self):
         self.create_terminal()
         self.page.evaluate('currentSettings.autoReconnect=false; tabs[0].ws.close()')
