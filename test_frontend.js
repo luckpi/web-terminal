@@ -208,16 +208,16 @@ test('fixed-size layout updates redraw without resizing the terminal', () => {
   assert.deepEqual(app.tab.term.refreshes, [[0, 23]]);
 });
 
-test('mobile layout reaches the keyboard across a scrolled visual viewport', () => {
+test('mobile layout pins the app to the visible viewport above the keyboard', () => {
   const app = setup();
   app.run('syncViewportHeight()');
   assert.equal(app.context.document.body.style.height, '800px');
-  app.context.window.visualViewport = { height: 430, offsetTop: 120 };
+  assert.equal(app.context.document.body.style.position, 'fixed');
+  assert.equal(app.context.document.body.style.top, '0px');
+  app.context.window.visualViewport = { height: 430, offsetTop: 120, pageTop: 170 };
   app.run('syncViewportHeight()');
-  assert.equal(app.context.document.body.style.height, '550px');
-  app.context.window.visualViewport = { height: 430, offsetTop: 20, pageTop: 170 };
-  app.run('syncViewportHeight()');
-  assert.equal(app.context.document.body.style.height, '600px');
+  assert.equal(app.context.document.body.style.height, '430px');
+  assert.equal(app.context.document.body.style.top, '120px');
 });
 
 test('mobile browsers are asked to resize content around the keyboard', () => {

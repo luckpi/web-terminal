@@ -1332,16 +1332,17 @@ async function closeAllTabs() {
 }
 
 function syncViewportHeight() {
-  // iOS keeps the layout viewport at its original height and scrolls the
-  // visual viewport down when the keyboard opens. Body coordinates start at
-  // the document origin, so the keyboard edge is pageTop + height. Using only
-  // height (or offsetTop when the layout viewport itself was scrolled) leaves
-  // a gap below the shortcut bar.
+  // Fixed elements are laid out against the layout viewport, while the
+  // keyboard only shrinks and shifts the visual viewport on several mobile
+  // browsers. Pin the whole application to that visible rectangle instead of
+  // relying on document coordinates, which browser-driven scrolling can move.
   const viewport = window.visualViewport;
-  const viewportTop = viewport
-    ? (typeof viewport.pageTop === 'number' ? viewport.pageTop : (viewport.offsetTop || 0))
-    : 0;
-  const h = viewport ? viewportTop + viewport.height : window.innerHeight;
+  const viewportTop = viewport ? (viewport.offsetTop || 0) : 0;
+  const h = viewport ? viewport.height : window.innerHeight;
+  document.body.style.position = 'fixed';
+  document.body.style.top = viewportTop + 'px';
+  document.body.style.left = '0';
+  document.body.style.right = '0';
   document.body.style.height = h + 'px';
 }
 
