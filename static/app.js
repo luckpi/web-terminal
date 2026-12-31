@@ -1333,11 +1333,15 @@ async function closeAllTabs() {
 
 function syncViewportHeight() {
   // iOS keeps the layout viewport at its original height and scrolls the
-  // visual viewport down when the keyboard opens. The distance from the
-  // layout top to the keyboard is therefore offsetTop + height, not just
-  // height; using only height leaves a gap below the shortcut bar.
+  // visual viewport down when the keyboard opens. Body coordinates start at
+  // the document origin, so the keyboard edge is pageTop + height. Using only
+  // height (or offsetTop when the layout viewport itself was scrolled) leaves
+  // a gap below the shortcut bar.
   const viewport = window.visualViewport;
-  const h = viewport ? (viewport.offsetTop || 0) + viewport.height : window.innerHeight;
+  const viewportTop = viewport
+    ? (typeof viewport.pageTop === 'number' ? viewport.pageTop : (viewport.offsetTop || 0))
+    : 0;
+  const h = viewport ? viewportTop + viewport.height : window.innerHeight;
   document.body.style.height = h + 'px';
 }
 

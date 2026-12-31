@@ -215,6 +215,9 @@ test('mobile layout reaches the keyboard across a scrolled visual viewport', () 
   app.context.window.visualViewport = { height: 430, offsetTop: 120 };
   app.run('syncViewportHeight()');
   assert.equal(app.context.document.body.style.height, '550px');
+  app.context.window.visualViewport = { height: 430, offsetTop: 20, pageTop: 170 };
+  app.run('syncViewportHeight()');
+  assert.equal(app.context.document.body.style.height, '600px');
 });
 
 test('mobile browsers are asked to resize content around the keyboard', () => {
